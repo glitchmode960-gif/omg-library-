@@ -123,14 +123,37 @@ local function Create(class, props, children)
     return obj
 end
 
+-- скорость анимаций: 1 = обычная, 2 = вдвое быстрее, 0 = анимации выключены
+Library.AnimSpeed = 1
+
+-- звуки интерфейса (можно заменить на свои: Library:SetSound("click", "rbxassetid://ID"))
+Library.Sounds = {
+    click = "rbxasset://sounds/button.wav",
+    toggle = "rbxasset://sounds/switch.mp3",
+    select = "rbxasset://sounds/clickfast.wav",
+    tick = "rbxasset://sounds/clickfast.wav",
+    tab = "rbxasset://sounds/snap.mp3",
+    open = "rbxasset://sounds/snap.mp3",
+    close = "rbxasset://sounds/switch.mp3",
+    notify = "rbxasset://sounds/electronicpingshort.wav",
+    success = "rbxasset://sounds/electronicpingshort.wav",
+    warning = "rbxasset://sounds/electronicpingshort.wav",
+    error = "rbxasset://sounds/bass.wav",
+}
+function Library:SetSound(name, id) Library.Sounds[name] = id end
+
 local function Tween(obj, props, t, style, dir)
-    local info = TweenInfo.new(t or 0.15, style or Enum.EasingStyle.Quad, dir or Enum.EasingDirection.Out)
+    if Library.AnimSpeed <= 0 then
+        for k, v in pairs(props) do pcall(function() obj[k] = v end) end
+        return
+    end
+    local info = TweenInfo.new((t or 0.15) / Library.AnimSpeed, style or Enum.EasingStyle.Quad, dir or Enum.EasingDirection.Out)
     TweenService:Create(obj, info, props):Play()
 end
 
-local function Apply(obj, props, anim, t)
+local function Apply(obj, props, anim, t, style)
     if anim then
-        Tween(obj, props, t)
+        Tween(obj, props, t, style)
     else
         for k, v in pairs(props) do obj[k] = v end
     end
@@ -260,6 +283,31 @@ function Library:CreateWindow(cfg)
         Themed(function() obj[prop] = T[key] end)
     end
 
+    -- градиент из акцентного цвета (объект должен иметь белый BackgroundColor3)
+    local function AccentGrad(obj, rot)
+        local g = Create("UIGradient", { Rotation = rot or 0, Parent = obj })
+        Themed(function()
+            g.Color = ColorSequence.new(T.Accent, T.Accent:Lerp(WHITE, 0.32))
+        end)
+        return g
+    end
+
+    -- бегущий блик по акцентной линии
+    local function Shimmer(obj)
+        local g = Create("UIGradient", { Offset = Vector2.new(-1, 0), Parent = obj })
+        Themed(function()
+            g.Color = ColorSequence.new({
+                ColorSequenceKeypoint.new(0, T.Accent),
+                ColorSequenceKeypoint.new(0.5, T.Accent:Lerp(WHITE, 0.6)),
+                ColorSequenceKeypoint.new(1, T.Accent),
+            })
+        end)
+        TweenService:Create(g, TweenInfo.new(2.6, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut, -1, true), {
+            Offset = Vector2.new(1, 0),
+        }):Play()
+        return g
+    end
+
     -- темизируемые конструкторы
     local function Stroke(obj, key, th)
         local s = Create("UIStroke", {
@@ -310,37 +358,95 @@ function Library:CreateWindow(cfg)
         return v
     end
 
-    local function PlayClick()
-        if cfg.ClickSound then
-            local s = Create("Sound", { SoundId = cfg.ClickSound, Volume = 0.5, Parent = gui })
-            s:Play()
-            game:GetService("Debris"):AddItem(s, 2)
+    -- звуки: кэшируем по одному Sound на событие
+    Window.SoundsEnabled = cfg.Sounds ~= false
+    Window.SoundVolume = cfg.SoundVolume or 0.5
+    local soundCache, lastPlay = {}, {}
+
+    function Window:PlaySound(name, vol)
+        if not Window.SoundsEnabled or Window._destroyed then return end
+        local id = (cfg.SoundIds and cfg.SoundIds[name])
+            or (name == "click" and cfg.ClickSound)
+            or Library.Sounds[name]
+        if not id or id == "" then return end
+        local now = os.clock()
+        if lastPlay[name] and now - lastPlay[name] < 0.04 then return end
+        lastPlay[name] = now
+        local s = soundCache[name]
+        if not s or not s.Parent then
+            s = Create("Sound", { Name = "RubySound_" .. name, SoundId = id, Parent = gui })
+            soundCache[name] = s
+        elseif s.SoundId ~= id then
+            s.SoundId = id
         end
+        s.Volume = Window.SoundVolume * (vol or 1)
+        s.PlaybackSpeed = 0.95 + math.random() * 0.1
+        s.TimePosition = 0
+        s:Play()
     end
+    function Window:SetSoundsEnabled(v) Window.SoundsEnabled = v and true or false end
+    function Window:SetSoundVolume(v) Window.SoundVolume = math.clamp(tonumber(v) or 0.5, 0, 1) end
+
+    local function Snd(name, vol) Window:PlaySound(name, vol) end
+    local function PlayClick() Snd("click") end
 
     local view = View()
     local minW, minH = 340, 230
-    local w = math.clamp(cfg.Width or 540, minW, math.max(minW, view.X - 30))
-    local h = math.clamp(cfg.Height or 350, minH, math.max(minH, view.Y - 30))
-    local sideW = cfg.SidebarWidth or 132
+    local w = math.clamp(cfg.Width or 560, minW, math.max(minW, view.X - 30))
+    local h = math.clamp(cfg.Height or 360, minH, math.max(minH, view.Y - 30))
+    local sideW = cfg.SidebarWidth or 142
     local userScale = cfg.Scale or 1
+    local TOPH = 42 -- высота верхней панели
 
-    -- главное окно: БЕЗ ClipsDescendants, чтобы углы были гладкими
-    local main = Box(gui, {
-        Size = UDim2.fromOffset(w, h),
+    -- frame: невидимый корень (его двигаем, масштабируем и меняем размер)
+    -- main: само окно (БЕЗ ClipsDescendants, чтобы углы были гладкими)
+    local frame = Create("Frame", {
+        Name = "Window", Size = UDim2.fromOffset(w, h), BackgroundTransparency = 1,
         Position = UDim2.fromOffset(math.floor((view.X - w) / 2), math.floor((view.Y - h) / 2)),
-    }, "Background")
+        Parent = gui,
+    })
+    local scale = Create("UIScale", { Scale = userScale, Parent = frame })
+    -- мягкая тень из нескольких слоёв
+    for i = 1, 6 do
+        local sh = Create("Frame", {
+            Size = UDim2.new(1, i * 7, 1, i * 7), Position = UDim2.new(0, -i * 3.5, 0, -i * 3.5 + 6),
+            BackgroundColor3 = BLACK, BackgroundTransparency = 0.45 + i * 0.09,
+            BorderSizePixel = 0, Parent = frame,
+        })
+        Round(sh, R + i * 3)
+    end
+    local main = Box(frame, { Size = UDim2.fromScale(1, 1) }, "Background")
     Round(main, R); Stroke(main)
-    local scale = Create("UIScale", { Scale = userScale, Parent = main })
+    Create("UIGradient", {
+        Rotation = 90, Parent = main,
+        Color = ColorSequence.new(Color3.fromRGB(255, 255, 255), Color3.fromRGB(222, 222, 230)),
+    })
 
     ------------------------------------------------------------ верхняя панель
-    local top = Box(main, { Size = UDim2.new(1, 0, 0, 36) }, "Topbar")
+    local top = Box(main, { Size = UDim2.new(1, 0, 0, TOPH) }, "Topbar")
     Round(top, R)
     Box(top, { Size = UDim2.new(1, 0, 0, R), Position = UDim2.new(0, 0, 1, -R) }, "Topbar")
     Box(top, { Size = UDim2.new(1, 0, 0, 1), Position = UDim2.new(0, 0, 1, -1) }, "Stroke")
+    local accentLine = Box(top, {
+        Size = UDim2.new(1, 0, 0, 2), Position = UDim2.new(0, 0, 1, -2),
+        BackgroundColor3 = WHITE, BackgroundTransparency = 0.25,
+    })
+    Shimmer(accentLine)
+
+    local logo = Create("Frame", {
+        Size = UDim2.fromOffset(26, 26), Position = UDim2.new(0, 10, 0.5, -13),
+        BorderSizePixel = 0, BackgroundColor3 = WHITE, Parent = top,
+    })
+    Round(logo, 8)
+    AccentGrad(logo, 45)
+    local logoText = Label(logo, {
+        Size = UDim2.fromScale(1, 1), Text = string.upper(string.sub(cfg.Title or "R", 1, 1)),
+        Font = Enum.Font.GothamBold, TextSize = 14, TextXAlignment = Enum.TextXAlignment.Center,
+    }, false)
+    logoText.TextColor3 = WHITE
 
     local titleBox = Create("Frame", {
-        Size = UDim2.new(1, -110, 1, 0), Position = UDim2.new(0, 14, 0, 0),
+        Size = UDim2.new(1, -160, 1, 0), Position = UDim2.new(0, 44, 0, 0),
         BackgroundTransparency = 1, Parent = top,
     })
     local tl = ListLayout(titleBox, 8)
@@ -348,7 +454,7 @@ function Library:CreateWindow(cfg)
     tl.VerticalAlignment = Enum.VerticalAlignment.Center
     local titleL = Label(titleBox, {
         Size = UDim2.new(0, 0, 1, 0), AutomaticSize = Enum.AutomaticSize.X,
-        Text = cfg.Title or "RubyUI", Font = Enum.Font.GothamBold, TextSize = 14,
+        Text = cfg.Title or "RubyUI", Font = Enum.Font.GothamBold, TextSize = 15,
     })
     local subL = Label(titleBox, {
         Size = UDim2.new(0, 0, 1, 0), AutomaticSize = Enum.AutomaticSize.X,
@@ -357,25 +463,25 @@ function Library:CreateWindow(cfg)
 
     local function TopButton(txt, xOff, key)
         local b = Create("TextButton", {
-            Size = UDim2.fromOffset(26, 26), Position = UDim2.new(1, xOff, 0.5, -13),
+            Size = UDim2.fromOffset(28, 28), Position = UDim2.new(1, xOff, 0.5, -14),
             Text = txt, Font = Enum.Font.GothamBold, TextSize = 14, AutoButtonColor = false,
             BorderSizePixel = 0, Parent = top,
         })
-        Round(b, 7)
+        Round(b, 14)
         Bind(b, "BackgroundColor3", "Element")
         Bind(b, "TextColor3", key)
         b.MouseEnter:Connect(function() Tween(b, { BackgroundColor3 = T.Hover }) end)
         b.MouseLeave:Connect(function() Tween(b, { BackgroundColor3 = T.Element }) end)
         return b
     end
-    local closeBtn = TopButton("X", -36, "Accent")
-    local minBtn = TopButton("-", -66, "Text")
+    local closeBtn = TopButton("X", -40, "Accent")
+    local minBtn = TopButton("-", -74, "Text")
 
-    MakeDraggable(top, main, nil, Conn, View)
+    MakeDraggable(top, frame, nil, Conn, View)
 
     ------------------------------------------------------------ боковая панель
     local sidebar = Box(main, {
-        Size = UDim2.new(0, sideW, 1, -36), Position = UDim2.new(0, 0, 0, 36),
+        Size = UDim2.new(0, sideW, 1, -TOPH), Position = UDim2.new(0, 0, 0, TOPH),
     }, "Topbar")
     Round(sidebar, R)
     Box(sidebar, { Size = UDim2.new(1, 0, 0, R) }, "Topbar")
@@ -385,7 +491,7 @@ function Library:CreateWindow(cfg)
     local searchBox = nil
     if cfg.Search ~= false then
         searchBox = Create("TextBox", {
-            Size = UDim2.new(1, -14, 0, 26), Position = UDim2.new(0, 6, 0, 8),
+            Size = UDim2.new(1, -18, 0, 30), Position = UDim2.new(0, 8, 0, 10),
             Font = Enum.Font.Gotham, TextSize = 12, PlaceholderText = "Поиск...", Text = "",
             ClearTextOnFocus = false, TextXAlignment = Enum.TextXAlignment.Left,
             BorderSizePixel = 0, Parent = sidebar,
@@ -396,19 +502,51 @@ function Library:CreateWindow(cfg)
         Bind(searchBox, "TextColor3", "Text")
         Bind(searchBox, "PlaceholderColor3", "SubText")
     end
-    local listTop = searchBox and 40 or 0
+    local listTop = searchBox and 48 or 0
+    local bottomH = (cfg.UserCard ~= false) and 58 or 0
 
     local tabList = Create("ScrollingFrame", {
-        Size = UDim2.new(1, -1, 1, -listTop), Position = UDim2.new(0, 0, 0, listTop),
+        Size = UDim2.new(1, -1, 1, -listTop - bottomH), Position = UDim2.new(0, 0, 0, listTop),
         BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 0,
         CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y, Parent = sidebar,
     })
-    ListLayout(tabList, 4)
-    Pad(tabList, 4, 6, 8, 6)
+    ListLayout(tabList, 5)
+    Pad(tabList, 4, 8, 8, 8)
+
+    -- карточка игрока внизу боковой панели
+    if bottomH > 0 then
+        local plr = Players.LocalPlayer
+        local uc = Box(sidebar, {
+            Size = UDim2.new(1, -18, 0, 46), Position = UDim2.new(0, 8, 1, -52),
+        }, "Element")
+        Round(uc, 10); Stroke(uc)
+        local av = Create("ImageLabel", {
+            Size = UDim2.fromOffset(32, 32), Position = UDim2.new(0, 7, 0.5, -16),
+            BackgroundTransparency = 0, BorderSizePixel = 0, Image = "", Parent = uc,
+        })
+        Round(av, 16)
+        Bind(av, "BackgroundColor3", "Background")
+        Label(uc, {
+            Size = UDim2.new(1, -50, 0, 16), Position = UDim2.new(0, 46, 0, 7),
+            Text = plr.DisplayName, Font = Enum.Font.GothamBold, TextSize = 12,
+            TextTruncate = Enum.TextTruncate.AtEnd,
+        })
+        Label(uc, {
+            Size = UDim2.new(1, -50, 0, 14), Position = UDim2.new(0, 46, 0, 24),
+            Text = "@" .. plr.Name, TextSize = 10, TextTruncate = Enum.TextTruncate.AtEnd,
+        }, "SubText")
+        task.spawn(function()
+            local ok, img = pcall(function()
+                return Players:GetUserThumbnailAsync(
+                    plr.UserId, Enum.ThumbnailType.HeadShot, Enum.ThumbnailSize.Size100x100)
+            end)
+            if ok and av.Parent then av.Image = img end
+        end)
+    end
 
     -- контент отступает от краёв, чтобы не вылезать за скруглённые углы
     local content = Create("Frame", {
-        Size = UDim2.new(1, -sideW - 4, 1, -44), Position = UDim2.new(0, sideW, 0, 36),
+        Size = UDim2.new(1, -sideW - 4, 1, -TOPH - 8), Position = UDim2.new(0, sideW, 0, TOPH),
         BackgroundTransparency = 1, Parent = main,
     })
 
@@ -426,7 +564,7 @@ function Library:CreateWindow(cfg)
             if IsPress(input) then
                 resizing = true
                 startPos = input.Position
-                startSize = Vector2.new(main.Size.X.Offset, main.Size.Y.Offset)
+                startSize = Vector2.new(frame.Size.X.Offset, frame.Size.Y.Offset)
             end
         end)
         Conn(UIS.InputChanged, function(input)
@@ -435,7 +573,7 @@ function Library:CreateWindow(cfg)
                 local vs = View()
                 local nw = math.clamp(startSize.X + d.X, minW, math.max(minW, vs.X - 20))
                 local nh = math.clamp(startSize.Y + d.Y, minH, math.max(minH, vs.Y - 20))
-                main.Size = UDim2.fromOffset(nw, nh)
+                frame.Size = UDim2.fromOffset(nw, nh)
             end
         end)
         Conn(UIS.InputEnded, function(input)
@@ -454,6 +592,13 @@ function Library:CreateWindow(cfg)
     Bind(float, "BackgroundColor3", "Background")
     Bind(float, "TextColor3", "Accent")
     Stroke(float, "Accent", 2)
+    local floatScale = Create("UIScale", { Scale = 1, Parent = float })
+    float.InputBegan:Connect(function(input)
+        if IsPress(input) then Tween(floatScale, { Scale = 0.86 }, 0.08) end
+    end)
+    float.InputEnded:Connect(function(input)
+        if IsPress(input) then Tween(floatScale, { Scale = 1 }, 0.3, Enum.EasingStyle.Back) end
+    end)
 
     ------------------------------------------------------------ счётчик FPS
     do
@@ -469,13 +614,25 @@ function Library:CreateWindow(cfg)
     end
 
     ------------------------------------------------------------ видимость / масштаб / тема
+    local shown, visToken = true, 0
     local function SetVisible(v)
-        if v then
-            scale.Scale = userScale * 0.92
-            main.Visible = true
-            Tween(scale, { Scale = userScale }, 0.18)
+        visToken = visToken + 1
+        local tok = visToken
+        shown = v and true or false
+        if shown then
+            frame.Visible = true
+            scale.Scale = userScale * 0.84
+            Tween(scale, { Scale = userScale }, 0.34, Enum.EasingStyle.Back)
+            Snd("open")
         else
-            main.Visible = false
+            Snd("close")
+            Tween(scale, { Scale = userScale * 0.9 }, 0.14, Enum.EasingStyle.Quad, Enum.EasingDirection.In)
+            task.delay(0.15, function()
+                if tok == visToken then
+                    frame.Visible = false
+                    scale.Scale = userScale
+                end
+            end)
         end
     end
 
@@ -483,10 +640,10 @@ function Library:CreateWindow(cfg)
         for _, fn in ipairs(updaters) do pcall(fn) end
     end
 
-    function Window:Toggle() SetVisible(not main.Visible) end
+    function Window:Toggle() SetVisible(not shown) end
     function Window:Show() SetVisible(true) end
     function Window:Hide() SetVisible(false) end
-    function Window:IsVisible() return main.Visible end
+    function Window:IsVisible() return shown end
     function Window:SetTitle(t) titleL.Text = tostring(t) end
     function Window:SetSubTitle(t) subL.Text = tostring(t) end
     function Window:SetToggleKey(k) Window.ToggleKey = k end
@@ -551,10 +708,16 @@ function Library:CreateWindow(cfg)
         local color = ({ success = T.Success, warning = T.Warning, error = T.Error })[o.Type or "info"] or T.Accent
         local dur = o.Duration or 4
 
-        local f = Box(notifHolder, {
+        local wrap = Create("Frame", {
+            Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
+            BackgroundTransparency = 1, Parent = notifHolder,
+        })
+        local f = Box(wrap, {
             Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1,
+            Position = UDim2.new(1, 70, 0, 0),
         }, "Topbar")
         Round(f, 8)
+        Snd(({ success = "success", warning = "warning", error = "error" })[o.Type or "info"] or "notify")
         local st = Stroke(f, "Stroke")
         st.Transparency = 1
         Pad(f, 8, 10, 8, 12)
@@ -564,6 +727,7 @@ function Library:CreateWindow(cfg)
             Size = UDim2.new(1, 0, 0, 16), Text = o.Title or "Уведомление",
             Font = Enum.Font.GothamBold, TextTransparency = 1,
         })
+        if o.Type and o.Type ~= "info" then t1.TextColor3 = color end
         local t2 = Label(f, {
             Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, Text = o.Text or "",
             TextSize = 12, TextWrapped = true, TextTransparency = 1,
@@ -575,6 +739,7 @@ function Library:CreateWindow(cfg)
         Round(track, 1)
 
         Tween(f, { BackgroundTransparency = 0.05 }, 0.25)
+        Tween(f, { Position = UDim2.new(0, 0, 0, 0) }, 0.42, Enum.EasingStyle.Back)
         Tween(st, { Transparency = 0 }, 0.25)
         Tween(t1, { TextTransparency = 0 }, 0.25)
         Tween(t2, { TextTransparency = 0 }, 0.25)
@@ -585,12 +750,13 @@ function Library:CreateWindow(cfg)
         local function dismiss()
             if dismissed or not f.Parent then return end
             dismissed = true
+            Tween(f, { Position = UDim2.new(1, 70, 0, 0) }, 0.3, Enum.EasingStyle.Quad, Enum.EasingDirection.In)
             Tween(f, { BackgroundTransparency = 1 }, 0.25)
             Tween(st, { Transparency = 1 }, 0.25)
             Tween(t1, { TextTransparency = 1 }, 0.25)
             Tween(t2, { TextTransparency = 1 }, 0.25)
             Tween(track, { BackgroundTransparency = 1 }, 0.25)
-            task.delay(0.3, function() f:Destroy() end)
+            task.delay(0.35, function() wrap:Destroy() end)
         end
         f.InputBegan:Connect(function(input)
             if IsPress(input) then dismiss() end
@@ -611,10 +777,13 @@ function Library:CreateWindow(cfg)
 
         local box = Box(overlay, {
             AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
-            Size = UDim2.new(0, math.min(300, main.Size.X.Offset - 40), 0, 0),
+            Size = UDim2.new(0, math.min(300, frame.Size.X.Offset - 40), 0, 0),
             AutomaticSize = Enum.AutomaticSize.Y,
         }, "Topbar")
         Round(box, 10); Stroke(box)
+        local boxScale = Create("UIScale", { Scale = 0.86, Parent = box })
+        Tween(boxScale, { Scale = 1 }, 0.3, Enum.EasingStyle.Back)
+        Snd("open")
         Pad(box, 14, 14, 14, 14)
         ListLayout(box, 8)
 
@@ -648,7 +817,8 @@ function Library:CreateWindow(cfg)
 
         local function close()
             Tween(overlay, { BackgroundTransparency = 1 }, 0.15)
-            box.Visible = false
+            Tween(boxScale, { Scale = 0.9 }, 0.12)
+            task.delay(0.12, function() box.Visible = false end)
             task.delay(0.16, function() overlay:Destroy() end)
         end
 
@@ -714,9 +884,9 @@ function Library:CreateWindow(cfg)
         for _, t in ipairs(tabs) do
             local sel = (t == entry)
             if sel and not t.page.Visible then
-                t.page.Position = UDim2.new(0, 0, 0, 12)
+                t.page.Position = UDim2.new(0, 0, 0, 18)
                 t.page.Visible = true
-                Tween(t.page, { Position = UDim2.new(0, 0, 0, 0) }, 0.2)
+                Tween(t.page, { Position = UDim2.new(0, 0, 0, 0) }, 0.32, Enum.EasingStyle.Quint)
             else
                 t.page.Visible = sel
             end
@@ -727,10 +897,10 @@ function Library:CreateWindow(cfg)
 
     function Window:AddSeparator(txt)
         local l = Label(tabList, {
-            Size = UDim2.new(1, 0, 0, 22), Text = string.upper(txt or ""),
+            Size = UDim2.new(1, 0, 0, 26), Text = string.upper(txt or ""),
             TextSize = 10, Font = Enum.Font.GothamBold,
         }, "SubText")
-        Pad(l, 0, 0, 0, 8)
+        Pad(l, 6, 0, 0, 10)
     end
 
     function Window:GetTab(name) return tabsByName[name] end
@@ -753,6 +923,39 @@ function Library:CreateWindow(cfg)
         task.delay(0.5, function() c:Destroy() end)
     end
 
+    -- стрелка-шеврон (вниз), поворачивается через Rotation
+    local function Chevron(parent, pos, rot)
+        local c = Create("Frame", {
+            Size = UDim2.fromOffset(14, 14), Position = pos, BackgroundTransparency = 1,
+            Rotation = rot or 0, Parent = parent,
+        })
+        for _, sgn in ipairs({ 1, -1 }) do
+            local bar = Create("Frame", {
+                Size = UDim2.fromOffset(8, 2), AnchorPoint = Vector2.new(0.5, 0.5),
+                Position = UDim2.fromOffset(7 - sgn * 2.6, 6), Rotation = sgn * 45,
+                BorderSizePixel = 0, Parent = c,
+            })
+            Round(bar, 1)
+            Bind(bar, "BackgroundColor3", "Accent")
+        end
+        return c
+    end
+
+    -- линия с плавным затуханием справа
+    local function FadeLine(parent, pos, key)
+        local ln = Create("Frame", {
+            Size = UDim2.new(1, 0, 0, 1), Position = pos, BorderSizePixel = 0, Parent = parent,
+        })
+        Bind(ln, "BackgroundColor3", key or "Stroke")
+        Create("UIGradient", {
+            Transparency = NumberSequence.new({
+                NumberSequenceKeypoint.new(0, 0), NumberSequenceKeypoint.new(1, 1),
+            }),
+            Parent = ln,
+        })
+        return ln
+    end
+
     ------------------------------------------------------------ элементы
     -- Attach вешает методы-элементы на Obj (вкладка или Collapsible)
     local function Attach(Obj, parent, scroller, entry)
@@ -763,20 +966,27 @@ function Library:CreateWindow(cfg)
         end
 
         local function Row(o, name, reserve, nameH, extra)
-            nameH, extra = nameH or 34, extra or 0
+            nameH, extra = nameH or 40, extra or 0
             local hasDesc = type(o.Desc) == "string" and o.Desc ~= ""
-            local topH = hasDesc and 46 or nameH
+            local topH = hasDesc and 54 or nameH
             local card = Box(parent, { Size = UDim2.new(1, 0, 0, topH + extra) }, "Element")
-            Round(card, 8); Stroke(card)
+            Round(card, 10)
+            local st = Stroke(card)
+            card.MouseEnter:Connect(function()
+                Tween(st, { Color = T.Accent:Lerp(T.Stroke, 0.45) }, 0.12)
+            end)
+            card.MouseLeave:Connect(function()
+                Tween(st, { Color = T.Stroke }, 0.15)
+            end)
             local nameL = Label(card, {
-                Size = UDim2.new(1, -reserve, 0, hasDesc and 18 or nameH),
-                Position = UDim2.new(0, 10, 0, hasDesc and 6 or 0),
-                Text = name, TextTruncate = Enum.TextTruncate.AtEnd,
+                Size = UDim2.new(1, -reserve, 0, hasDesc and 20 or nameH),
+                Position = UDim2.new(0, 14, 0, hasDesc and 8 or 0),
+                Text = name, TextSize = 14, TextTruncate = Enum.TextTruncate.AtEnd,
             })
             if hasDesc then
                 Label(card, {
-                    Size = UDim2.new(1, -reserve, 0, 14), Position = UDim2.new(0, 10, 0, 24),
-                    Text = o.Desc, TextSize = 11, TextTruncate = Enum.TextTruncate.AtEnd,
+                    Size = UDim2.new(1, -reserve, 0, 16), Position = UDim2.new(0, 14, 0, 28),
+                    Text = o.Desc, TextSize = 12, TextTruncate = Enum.TextTruncate.AtEnd,
                 }, "SubText")
             end
             return card, nameL, topH
@@ -789,7 +999,7 @@ function Library:CreateWindow(cfg)
                 Size = UDim2.fromScale(1, 1), BackgroundColor3 = BLACK, BackgroundTransparency = 0.55,
                 Text = "", AutoButtonColor = false, BorderSizePixel = 0, ZIndex = 20, Visible = false, Parent = card,
             })
-            Round(lock, 8)
+            Round(lock, 10)
             function obj:SetEnabled(v) lock.Visible = not v end
             function obj:SetName(t)
                 nameL.Text = tostring(t)
@@ -818,19 +1028,20 @@ function Library:CreateWindow(cfg)
             b.Parent = card
             b.AutoButtonColor = false
             b.BorderSizePixel = 0
-            Round(b, 6); Stroke(b)
+            Round(b, 8); Stroke(b)
             Bind(b, "BackgroundColor3", "Background")
             return b
         end
 
         -------------------------------------------------------- оформление
         function Obj:Section(txt)
-            local f = Create("Frame", { Size = UDim2.new(1, 0, 0, 24), BackgroundTransparency = 1, Parent = parent })
+            local f = Create("Frame", { Size = UDim2.new(1, 0, 0, 28), BackgroundTransparency = 1, Parent = parent })
+            Round(Box(f, { Size = UDim2.fromOffset(4, 14), Position = UDim2.new(0, 2, 0, 5) }, "Accent"), 2)
             local l = Label(f, {
-                Size = UDim2.new(1, 0, 0, 22), Text = string.upper(txt or ""),
-                Font = Enum.Font.GothamBold, TextSize = 12,
+                Size = UDim2.new(1, -14, 0, 24), Position = UDim2.new(0, 14, 0, 0),
+                Text = string.upper(txt or ""), Font = Enum.Font.GothamBold, TextSize = 12,
             }, "Accent")
-            Box(f, { Size = UDim2.new(1, 0, 0, 1), Position = UDim2.new(0, 0, 1, -2) }, "Stroke")
+            FadeLine(f, UDim2.new(0, 0, 1, -3), "Accent")
             Reg(f, txt, "deco")
             return {
                 Set = function(_, v) l.Text = string.upper(tostring(v)) end,
@@ -839,14 +1050,15 @@ function Library:CreateWindow(cfg)
         end
 
         function Obj:Divider()
-            local d = Box(parent, { Size = UDim2.new(1, 0, 0, 1) }, "Stroke")
+            local d = Create("Frame", { Size = UDim2.new(1, 0, 0, 6), BackgroundTransparency = 1, Parent = parent })
+            FadeLine(d, UDim2.new(0, 0, 0.5, 0), "Stroke")
             Reg(d, "", "deco")
         end
 
         function Obj:Label(txt)
             local l = Label(parent, {
                 Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
-                Text = txt or "", TextWrapped = true,
+                Text = txt or "", TextWrapped = true, TextSize = 13,
             }, "SubText")
             Reg(l, "", "deco")
             return {
@@ -858,15 +1070,15 @@ function Library:CreateWindow(cfg)
         function Obj:Paragraph(o)
             o = o or {}
             local card = Box(parent, { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y }, "Element")
-            Round(card, 8); Stroke(card)
-            Pad(card, 8, 10, 8, 10)
-            ListLayout(card, 3)
+            Round(card, 10); Stroke(card)
+            Pad(card, 12, 14, 12, 14)
+            ListLayout(card, 4)
             local t = Label(card, {
-                Size = UDim2.new(1, 0, 0, 16), Text = o.Title or "", Font = Enum.Font.GothamBold,
+                Size = UDim2.new(1, 0, 0, 18), Text = o.Title or "", Font = Enum.Font.GothamBold, TextSize = 14,
             })
             local c = Label(card, {
                 Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
-                Text = o.Content or "", TextSize = 12, TextWrapped = true,
+                Text = o.Content or "", TextSize = 13, TextWrapped = true,
             }, "SubText")
             Reg(card, "", "deco")
             return {
@@ -878,9 +1090,9 @@ function Library:CreateWindow(cfg)
 
         function Obj:Info(o)
             o = o or {}
-            local card, nameL = Row(o, o.Name or "Info", 160, 30)
+            local card, nameL = Row(o, o.Name or "Info", 170, 36)
             local valL = Label(card, {
-                Size = UDim2.new(0, 150, 1, 0), Position = UDim2.new(1, -160, 0, 0),
+                Size = UDim2.new(0, 156, 1, 0), Position = UDim2.new(1, -170, 0, 0),
                 Text = tostring(o.Value or ""), TextXAlignment = Enum.TextXAlignment.Right,
                 TextTruncate = Enum.TextTruncate.AtEnd,
             }, "Accent")
@@ -894,7 +1106,7 @@ function Library:CreateWindow(cfg)
         function Obj:Button(o)
             o = o or {}
             local accent = o.Style == "Accent"
-            local card, nameL = Row(o, o.Name or "Button", 40, 34)
+            local card, nameL = Row(o, o.Name or "Button", 50, 42)
             card.ClipsDescendants = true
             local function base() return accent and T.Accent or T.Element end
             local function hover() return accent and T.Accent:Lerp(WHITE, 0.12) or T.Hover end
@@ -905,11 +1117,12 @@ function Library:CreateWindow(cfg)
             local hit = Create("TextButton", {
                 Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = "", Parent = card,
             })
-            local arrow = Label(hit, {
-                Size = UDim2.new(0, 20, 1, 0), Position = UDim2.new(1, -26, 0, 0), Text = ">",
-                Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Center,
-            }, "Accent")
-            if accent then Themed(function() arrow.TextColor3 = WHITE end) end
+            local arrow = Chevron(hit, UDim2.new(1, -28, 0.5, -7), -90)
+            if accent then
+                for _, bar in ipairs(arrow:GetChildren()) do
+                    Themed(function() bar.BackgroundColor3 = WHITE end)
+                end
+            end
 
             hit.MouseEnter:Connect(function() Tween(card, { BackgroundColor3 = hover() }) end)
             hit.MouseLeave:Connect(function() Tween(card, { BackgroundColor3 = base() }) end)
@@ -935,19 +1148,19 @@ function Library:CreateWindow(cfg)
             local value = o.Default == true
             local key = o.Keybind
             local bindable = (o.Keybind ~= nil) or (o.Bindable == true)
-            local card, nameL = Row(o, o.Name or "Toggle", bindable and 130 or 60)
+            local card, nameL = Row(o, o.Name or "Toggle", bindable and 150 or 70)
             local hit = Create("TextButton", {
                 Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = "", Parent = card,
             })
-            local sw = Box(hit, { Size = UDim2.fromOffset(36, 18), Position = UDim2.new(1, -46, 0.5, -9) })
-            Round(sw, 9); Stroke(sw)
+            local sw = Box(hit, { Size = UDim2.fromOffset(44, 24), Position = UDim2.new(1, -58, 0.5, -12) })
+            Round(sw, 12); Stroke(sw)
             local knob = Box(sw, {
-                Size = UDim2.fromOffset(14, 14), Position = UDim2.fromOffset(2, 2), BackgroundColor3 = WHITE,
+                Size = UDim2.fromOffset(18, 18), Position = UDim2.fromOffset(3, 3), BackgroundColor3 = WHITE,
             })
-            Round(knob, 7)
+            Round(knob, 9)
 
             local function render(anim)
-                Apply(knob, { Position = value and UDim2.fromOffset(20, 2) or UDim2.fromOffset(2, 2) }, anim)
+                Apply(knob, { Position = value and UDim2.fromOffset(23, 3) or UDim2.fromOffset(3, 3) }, anim, 0.28, Enum.EasingStyle.Back)
                 Apply(sw, { BackgroundColor3 = value and T.Accent or T.Stroke }, anim)
             end
             Themed(function() render(false) end)
@@ -965,8 +1178,8 @@ function Library:CreateWindow(cfg)
             local kb, listening = nil, false
             if bindable then
                 kb = SmallBox(card, {
-                    Size = UDim2.fromOffset(56, 22), Position = UDim2.new(1, -108, 0.5, -11),
-                    Font = Enum.Font.GothamMedium, TextSize = 11, Text = key and key.Name or "None",
+                    Size = UDim2.fromOffset(62, 26), Position = UDim2.new(1, -130, 0.5, -13),
+                    Font = Enum.Font.GothamMedium, TextSize = 12, Text = key and key.Name or "None",
                 })
                 Bind(kb, "TextColor3", "SubText")
                 kb.MouseButton1Click:Connect(function()
@@ -1004,7 +1217,7 @@ function Library:CreateWindow(cfg)
             end
 
             hit.MouseButton1Click:Connect(function()
-                PlayClick()
+                Snd("toggle")
                 obj:Set(not value)
             end)
             if o.Default ~= nil and not o.NoInit then task.defer(Safe, o.Callback, value) end
@@ -1018,27 +1231,29 @@ function Library:CreateWindow(cfg)
             local suffix = o.Suffix or ""
             local value = math.clamp(o.Default or min, min, max)
 
-            local card, nameL, topH = Row(o, o.Name or "Slider", 100, 28, 24)
+            local card, nameL, topH = Row(o, o.Name or "Slider", 110, 36, 28)
             local valBox = Create("TextBox", {
-                Size = UDim2.new(0, 90, 0, 28), Position = UDim2.new(1, -100, 0, 0),
-                BackgroundTransparency = 1, Font = Enum.Font.GothamMedium, TextSize = 13,
+                Size = UDim2.new(0, 96, 0, 36), Position = UDim2.new(1, -110, 0, 0),
+                BackgroundTransparency = 1, Font = Enum.Font.GothamBold, TextSize = 14,
                 TextXAlignment = Enum.TextXAlignment.Right, ClearTextOnFocus = true, Text = "",
                 BorderSizePixel = 0, Parent = card,
             })
             Bind(valBox, "TextColor3", "Accent")
             local bar = Box(card, {
-                Size = UDim2.new(1, -20, 0, 6), Position = UDim2.new(0, 10, 0, topH + 8),
+                Size = UDim2.new(1, -28, 0, 8), Position = UDim2.new(0, 14, 0, topH + 6),
             }, "Stroke")
-            Round(bar, 3)
-            local fill = Box(bar, { Size = UDim2.new(0, 0, 1, 0) }, "Accent")
-            Round(fill, 3)
+            Round(bar, 4)
+            local fill = Box(bar, { Size = UDim2.new(0, 0, 1, 0), BackgroundColor3 = WHITE })
+            Round(fill, 4)
+            AccentGrad(fill, 0)
             local knob = Box(bar, {
-                Size = UDim2.fromOffset(12, 12), AnchorPoint = Vector2.new(0.5, 0.5),
+                Size = UDim2.fromOffset(18, 18), AnchorPoint = Vector2.new(0.5, 0.5),
                 Position = UDim2.new(0, 0, 0.5, 0), BackgroundColor3 = WHITE,
             })
-            Round(knob, 6)
+            Round(knob, 9)
+            Stroke(knob, "Accent", 2)
             local hit = Create("Frame", {
-                Size = UDim2.new(1, 0, 0, 24), Position = UDim2.new(0, 0, 0, topH),
+                Size = UDim2.new(1, 0, 0, 30), Position = UDim2.new(0, 0, 0, topH - 4),
                 BackgroundTransparency = 1, Active = true, Parent = card,
             })
 
@@ -1073,12 +1288,15 @@ function Library:CreateWindow(cfg)
             local dragging = false
             local function fromX(x)
                 local rel = math.clamp((x - bar.AbsolutePosition.X) / math.max(bar.AbsoluteSize.X, 1), 0, 1)
+                local before = value
                 obj:Set(min + (max - min) * rel)
+                if value ~= before then Snd("tick", 0.5) end
             end
             hit.InputBegan:Connect(function(input)
                 if IsPress(input) then
                     dragging = true
                     scroller.ScrollingEnabled = false
+                    Tween(knob, { Size = UDim2.fromOffset(24, 24) }, 0.16, Enum.EasingStyle.Back)
                     fromX(input.Position.X)
                 end
             end)
@@ -1089,6 +1307,7 @@ function Library:CreateWindow(cfg)
                 if dragging and IsPress(input) then
                     dragging = false
                     scroller.ScrollingEnabled = true
+                    Tween(knob, { Size = UDim2.fromOffset(18, 18) }, 0.22, Enum.EasingStyle.Back)
                 end
             end)
 
@@ -1102,20 +1321,20 @@ function Library:CreateWindow(cfg)
             o = o or {}
             local min, max, step = o.Min or 0, o.Max or 100, o.Step or 1
             local value = math.clamp(o.Default or min, min, max)
-            local card, nameL = Row(o, o.Name or "Stepper", 140)
+            local card, nameL = Row(o, o.Name or "Stepper", 160)
 
             local function mk(txt, x)
                 local b = SmallBox(card, {
-                    Size = UDim2.fromOffset(24, 24), Position = UDim2.new(1, x, 0.5, -12),
-                    Text = txt, Font = Enum.Font.GothamBold, TextSize = 16,
+                    Size = UDim2.fromOffset(30, 30), Position = UDim2.new(1, x, 0.5, -15),
+                    Text = txt, Font = Enum.Font.GothamBold, TextSize = 18,
                 })
                 Bind(b, "TextColor3", "Accent")
                 return b
             end
-            local minus, plus = mk("-", -126), mk("+", -34)
+            local minus, plus = mk("-", -144), mk("+", -44)
             local valL = Label(card, {
-                Size = UDim2.fromOffset(62, 24), Position = UDim2.new(1, -98, 0.5, -12),
-                TextXAlignment = Enum.TextXAlignment.Center,
+                Size = UDim2.fromOffset(62, 30), Position = UDim2.new(1, -112, 0.5, -15),
+                TextXAlignment = Enum.TextXAlignment.Center, Font = Enum.Font.GothamBold, TextSize = 14,
             })
 
             local obj = {}
@@ -1145,15 +1364,15 @@ function Library:CreateWindow(cfg)
         function Obj:Input(o)
             o = o or {}
             local value = o.Default ~= nil and tostring(o.Default) or ""
-            local card, nameL = Row(o, o.Name or "Input", 150)
+            local card, nameL = Row(o, o.Name or "Input", 176)
             local box = Create("TextBox", {
-                Size = UDim2.new(0, 130, 0, 24), Position = UDim2.new(1, -140, 0.5, -12),
+                Size = UDim2.new(0, 156, 0, 30), Position = UDim2.new(1, -168, 0.5, -15),
                 Text = value, PlaceholderText = o.Placeholder or "...", Font = Enum.Font.Gotham,
-                TextSize = 12, ClearTextOnFocus = o.ClearOnFocus == true,
+                TextSize = 13, ClearTextOnFocus = o.ClearOnFocus == true,
                 TextTruncate = Enum.TextTruncate.AtEnd, BorderSizePixel = 0, Parent = card,
             })
-            Round(box, 6); Stroke(box)
-            Pad(box, 0, 6, 0, 6)
+            Round(box, 8); Stroke(box)
+            Pad(box, 0, 8, 0, 8)
             Bind(box, "BackgroundColor3", "Background")
             Bind(box, "TextColor3", "Text")
             Bind(box, "PlaceholderColor3", "SubText")
@@ -1192,10 +1411,10 @@ function Library:CreateWindow(cfg)
             o = o or {}
             local key = o.Default
             local listening = false
-            local card, nameL = Row(o, o.Name or "Keybind", 100)
+            local card, nameL = Row(o, o.Name or "Keybind", 120)
             local kb = SmallBox(card, {
-                Size = UDim2.fromOffset(80, 24), Position = UDim2.new(1, -90, 0.5, -12),
-                Font = Enum.Font.GothamMedium, TextSize = 12, Text = "",
+                Size = UDim2.fromOffset(92, 30), Position = UDim2.new(1, -106, 0.5, -15),
+                Font = Enum.Font.GothamBold, TextSize = 12, Text = "",
             })
             Bind(kb, "TextColor3", "Accent")
 
@@ -1244,7 +1463,7 @@ function Library:CreateWindow(cfg)
             o = o or {}
             local multi = o.Multi == true
             local options = o.Options or {}
-            local ROW = 26
+            local ROW = 32
             local useSearch = (o.Search == true) or (o.Search == nil and #options > 7)
             local value
             if multi then
@@ -1257,37 +1476,34 @@ function Library:CreateWindow(cfg)
             end
             local open = false
 
-            local holder = Box(parent, { Size = UDim2.new(1, 0, 0, 36), ClipsDescendants = true }, "Element")
-            Round(holder, 8); Stroke(holder)
+            local holder = Box(parent, { Size = UDim2.new(1, 0, 0, 42), ClipsDescendants = true }, "Element")
+            Round(holder, 10); Stroke(holder)
             local header = Create("TextButton", {
-                Size = UDim2.new(1, 0, 0, 36), BackgroundTransparency = 1, Text = "", Parent = holder,
+                Size = UDim2.new(1, 0, 0, 42), BackgroundTransparency = 1, Text = "", Parent = holder,
             })
             local title = Label(header, {
-                Size = UDim2.new(1, -40, 1, 0), Position = UDim2.new(0, 10, 0, 0),
-                TextTruncate = Enum.TextTruncate.AtEnd,
+                Size = UDim2.new(1, -48, 1, 0), Position = UDim2.new(0, 14, 0, 0),
+                TextSize = 14, TextTruncate = Enum.TextTruncate.AtEnd,
             })
-            local arrow = Label(header, {
-                Size = UDim2.new(0, 20, 1, 0), Position = UDim2.new(1, -28, 0, 0), Text = "v",
-                Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Center,
-            }, "Accent")
+            local arrow = Chevron(header, UDim2.new(1, -30, 0.5, -7), 0)
 
             local sbox = nil
             if useSearch then
                 sbox = Create("TextBox", {
-                    Size = UDim2.new(1, -12, 0, 24), Position = UDim2.new(0, 6, 0, 40),
-                    Font = Enum.Font.Gotham, TextSize = 12, PlaceholderText = "Поиск...", Text = "",
+                    Size = UDim2.new(1, -16, 0, 28), Position = UDim2.new(0, 8, 0, 46),
+                    Font = Enum.Font.Gotham, TextSize = 13, PlaceholderText = "Поиск...", Text = "",
                     ClearTextOnFocus = false, BorderSizePixel = 0, Parent = holder,
                 })
-                Round(sbox, 6); Stroke(sbox)
-                Pad(sbox, 0, 6, 0, 8)
+                Round(sbox, 8); Stroke(sbox)
+                Pad(sbox, 0, 8, 0, 10)
                 Bind(sbox, "BackgroundColor3", "Background")
                 Bind(sbox, "TextColor3", "Text")
                 Bind(sbox, "PlaceholderColor3", "SubText")
             end
-            local listY = useSearch and 68 or 40
+            local listY = useSearch and 80 or 48
             local list = Create("ScrollingFrame", {
-                Position = UDim2.new(0, 6, 0, listY), BackgroundTransparency = 1, BorderSizePixel = 0,
-                ScrollBarThickness = 2, CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y,
+                Position = UDim2.new(0, 8, 0, listY), BackgroundTransparency = 1, BorderSizePixel = 0,
+                ScrollBarThickness = 3, CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y,
                 Parent = holder,
             })
             Bind(list, "ScrollBarImageColor3", "Accent")
@@ -1319,12 +1535,12 @@ function Library:CreateWindow(cfg)
                 title.Text = (o.Name or "Dropdown") .. ": " .. shown
             end
             local function openHeight()
-                return listY + math.min(#options, 5) * (ROW + 3) + 6
+                return listY + math.min(#options, 5) * (ROW + 3) + 8
             end
             local function setOpen(v)
                 open = v
-                Tween(holder, { Size = UDim2.new(1, 0, 0, open and openHeight() or 36) }, 0.18)
-                Tween(arrow, { Rotation = open and 180 or 0 }, 0.18)
+                Tween(holder, { Size = UDim2.new(1, 0, 0, open and openHeight() or 42) }, 0.3, Enum.EasingStyle.Quint)
+                Tween(arrow, { Rotation = open and 180 or 0 }, 0.3, Enum.EasingStyle.Back)
             end
 
             local obj = {}
@@ -1333,16 +1549,16 @@ function Library:CreateWindow(cfg)
                     if c:IsA("TextButton") then c:Destroy() end
                 end
                 rows = {}
-                list.Size = UDim2.new(1, -12, 0, math.min(#options, 5) * (ROW + 3))
+                list.Size = UDim2.new(1, -16, 0, math.min(#options, 5) * (ROW + 3))
                 for _, opt in ipairs(options) do
                     local b = Create("TextButton", {
-                        Size = UDim2.new(1, -4, 0, ROW), Text = tostring(opt), Font = Enum.Font.Gotham,
-                        TextSize = 12, AutoButtonColor = false, BorderSizePixel = 0, Parent = list,
+                        Size = UDim2.new(1, -6, 0, ROW), Text = tostring(opt), Font = Enum.Font.GothamMedium,
+                        TextSize = 13, AutoButtonColor = false, BorderSizePixel = 0, Parent = list,
                     })
-                    Round(b, 6)
+                    Round(b, 8)
                     rows[opt] = b
                     b.MouseButton1Click:Connect(function()
-                        PlayClick()
+                        Snd("select")
                         if multi then
                             local idx = table.find(value, opt)
                             if idx then table.remove(value, idx) else value[#value + 1] = opt end
@@ -1396,7 +1612,10 @@ function Library:CreateWindow(cfg)
             end
             function obj:Import(v) obj:Set(v) end
 
-            header.MouseButton1Click:Connect(function() setOpen(not open) end)
+            header.MouseButton1Click:Connect(function()
+                PlayClick()
+                setOpen(not open)
+            end)
             Themed(function() refreshRows() end)
             build()
             renderTitle()
@@ -1415,9 +1634,9 @@ function Library:CreateWindow(cfg)
             o = o or {}
             local options = o.Options or {}
             local value = o.Default
-            local card, nameL, topH = Row(o, o.Name or "Segmented", 20, 26, 34)
+            local card, nameL, topH = Row(o, o.Name or "Segmented", 20, 34, 40)
             local row = Create("Frame", {
-                Size = UDim2.new(1, -16, 0, 26), Position = UDim2.new(0, 8, 0, topH + 2),
+                Size = UDim2.new(1, -20, 0, 32), Position = UDim2.new(0, 10, 0, topH - 2),
                 BackgroundTransparency = 1, Parent = card,
             })
             local rl = ListLayout(row, 4)
@@ -1437,13 +1656,13 @@ function Library:CreateWindow(cfg)
             for _, opt in ipairs(options) do
                 local b = Create("TextButton", {
                     Size = UDim2.new(1 / n, -4 * (n - 1) / n, 1, 0), Text = tostring(opt),
-                    Font = Enum.Font.GothamMedium, TextSize = 12, AutoButtonColor = false,
+                    Font = Enum.Font.GothamBold, TextSize = 12, AutoButtonColor = false,
                     BorderSizePixel = 0, Parent = row,
                 })
-                Round(b, 6)
+                Round(b, 8)
                 btns[opt] = b
                 b.MouseButton1Click:Connect(function()
-                    PlayClick()
+                    Snd("select")
                     obj:Set(opt)
                 end)
             end
@@ -1469,37 +1688,37 @@ function Library:CreateWindow(cfg)
             local color = o.Default or Color3.fromRGB(255, 255, 255)
             local hh, ss, vv = color:ToHSV()
             local open = false
-            local OPEN_H = 204
+            local OPEN_H = 232
 
-            local holder = Box(parent, { Size = UDim2.new(1, 0, 0, 36), ClipsDescendants = true }, "Element")
-            Round(holder, 8); Stroke(holder)
+            local holder = Box(parent, { Size = UDim2.new(1, 0, 0, 42), ClipsDescendants = true }, "Element")
+            Round(holder, 10); Stroke(holder)
             local header = Create("TextButton", {
-                Size = UDim2.new(1, 0, 0, 36), BackgroundTransparency = 1, Text = "", Parent = holder,
+                Size = UDim2.new(1, 0, 0, 42), BackgroundTransparency = 1, Text = "", Parent = holder,
             })
             local nameL = Label(header, {
-                Size = UDim2.new(1, -60, 1, 0), Position = UDim2.new(0, 10, 0, 0),
-                Text = o.Name or "Color", TextTruncate = Enum.TextTruncate.AtEnd,
+                Size = UDim2.new(1, -70, 1, 0), Position = UDim2.new(0, 14, 0, 0),
+                Text = o.Name or "Color", TextSize = 14, TextTruncate = Enum.TextTruncate.AtEnd,
             })
             local swatch = Create("Frame", {
-                Size = UDim2.fromOffset(34, 18), Position = UDim2.new(1, -44, 0.5, -9),
+                Size = UDim2.fromOffset(40, 22), Position = UDim2.new(1, -54, 0.5, -11),
                 BorderSizePixel = 0, BackgroundColor3 = color, Parent = header,
             })
-            Round(swatch, 5); Stroke(swatch)
+            Round(swatch, 7); Stroke(swatch)
 
             local sv = Create("Frame", {
-                Size = UDim2.new(1, -16, 0, 100), Position = UDim2.new(0, 8, 0, 44),
+                Size = UDim2.new(1, -20, 0, 112), Position = UDim2.new(0, 10, 0, 50),
                 BorderSizePixel = 0, BackgroundColor3 = Color3.fromHSV(hh, 1, 1), Parent = holder,
             })
-            Round(sv, 6)
+            Round(sv, 8)
             local white = Create("Frame", {
                 Size = UDim2.fromScale(1, 1), BackgroundColor3 = WHITE, BorderSizePixel = 0, Parent = sv,
             })
-            Round(white, 6)
+            Round(white, 8)
             Create("UIGradient", { Transparency = NumberSequence.new(0, 1), Parent = white })
             local black = Create("Frame", {
                 Size = UDim2.fromScale(1, 1), BackgroundColor3 = BLACK, BorderSizePixel = 0, Parent = sv,
             })
-            Round(black, 6)
+            Round(black, 8)
             Create("UIGradient", { Rotation = 90, Transparency = NumberSequence.new(1, 0), Parent = black })
             local cursor = Create("Frame", {
                 Size = UDim2.fromOffset(12, 12), AnchorPoint = Vector2.new(0.5, 0.5),
@@ -1509,10 +1728,10 @@ function Library:CreateWindow(cfg)
             Create("UIStroke", { Color = WHITE, Thickness = 2, Parent = cursor })
 
             local hue = Create("Frame", {
-                Size = UDim2.new(1, -16, 0, 12), Position = UDim2.new(0, 8, 0, 152),
+                Size = UDim2.new(1, -20, 0, 14), Position = UDim2.new(0, 10, 0, 172),
                 BackgroundColor3 = WHITE, BorderSizePixel = 0, Parent = holder,
             })
-            Round(hue, 6)
+            Round(hue, 7)
             local seq = {}
             for i = 0, 6 do
                 seq[#seq + 1] = ColorSequenceKeypoint.new(i / 6, Color3.fromHSV(i == 6 and 0 or i / 6, 1, 1))
@@ -1526,20 +1745,21 @@ function Library:CreateWindow(cfg)
             Create("UIStroke", { Color = BLACK, Thickness = 1, Parent = hueCursor })
 
             local hex = Create("TextBox", {
-                Size = UDim2.new(1, -78, 0, 24), Position = UDim2.new(0, 8, 0, 172),
-                Font = Enum.Font.Gotham, TextSize = 12, ClearTextOnFocus = false,
+                Size = UDim2.new(1, -90, 0, 30), Position = UDim2.new(0, 10, 0, 196),
+                Font = Enum.Font.Gotham, TextSize = 13, ClearTextOnFocus = false,
                 BorderSizePixel = 0, Text = "", PlaceholderText = "#RRGGBB", Parent = holder,
             })
-            Round(hex, 6); Stroke(hex)
+            Round(hex, 8); Stroke(hex)
+            Pad(hex, 0, 8, 0, 10)
             Bind(hex, "BackgroundColor3", "Background")
             Bind(hex, "TextColor3", "Text")
             Bind(hex, "PlaceholderColor3", "SubText")
             local rgbBtn = Create("TextButton", {
-                Size = UDim2.fromOffset(60, 24), Position = UDim2.new(1, -68, 0, 172),
+                Size = UDim2.fromOffset(64, 30), Position = UDim2.new(1, -74, 0, 196),
                 Font = Enum.Font.GothamBold, TextSize = 12, Text = "RGB", AutoButtonColor = false,
                 BorderSizePixel = 0, Parent = holder,
             })
-            Round(rgbBtn, 6); Stroke(rgbBtn)
+            Round(rgbBtn, 8); Stroke(rgbBtn)
 
             local function update(fire)
                 color = Color3.fromHSV(hh, ss, vv)
@@ -1629,7 +1849,8 @@ function Library:CreateWindow(cfg)
             end)
             header.MouseButton1Click:Connect(function()
                 open = not open
-                Tween(holder, { Size = UDim2.new(1, 0, 0, open and OPEN_H or 36) }, 0.18)
+                PlayClick()
+                Tween(holder, { Size = UDim2.new(1, 0, 0, open and OPEN_H or 42) }, 0.3, Enum.EasingStyle.Quint)
             end)
 
             update(false)
@@ -1642,17 +1863,18 @@ function Library:CreateWindow(cfg)
             o = o or {}
             local min, max = o.Min or 0, o.Max or 100
             local value = math.clamp(o.Default or min, min, max)
-            local card, nameL, topH = Row(o, o.Name or "Progress", 90, 26, 18)
+            local card, nameL, topH = Row(o, o.Name or "Progress", 100, 34, 20)
             local valL = Label(card, {
-                Size = UDim2.new(0, 80, 0, 26), Position = UDim2.new(1, -90, 0, 0),
-                TextXAlignment = Enum.TextXAlignment.Right,
+                Size = UDim2.new(0, 90, 0, 34), Position = UDim2.new(1, -104, 0, 0),
+                TextXAlignment = Enum.TextXAlignment.Right, Font = Enum.Font.GothamBold, TextSize = 14,
             }, "Accent")
             local bar = Box(card, {
-                Size = UDim2.new(1, -20, 0, 8), Position = UDim2.new(0, 10, 0, topH + 2),
+                Size = UDim2.new(1, -28, 0, 10), Position = UDim2.new(0, 14, 0, topH),
             }, "Stroke")
-            Round(bar, 4)
-            local fill = Box(bar, { Size = UDim2.new(0, 0, 1, 0) }, "Accent")
-            Round(fill, 4)
+            Round(bar, 5)
+            local fill = Box(bar, { Size = UDim2.new(0, 0, 1, 0), BackgroundColor3 = WHITE })
+            Round(fill, 5)
+            AccentGrad(fill, 0)
 
             local function render(anim)
                 local rel = (max == min) and 0 or (value - min) / (max - min)
@@ -1681,13 +1903,13 @@ function Library:CreateWindow(cfg)
             o = o or {}
             local maxLines = o.MaxLines or 100
             local card = Box(parent, { Size = UDim2.new(1, 0, 0, o.Height or 140) }, "Element")
-            Round(card, 8); Stroke(card)
+            Round(card, 10); Stroke(card)
             local nameL = Label(card, {
-                Size = UDim2.new(1, -20, 0, 20), Position = UDim2.new(0, 10, 0, 4),
-                Text = o.Name or "Консоль", Font = Enum.Font.GothamBold, TextSize = 12,
+                Size = UDim2.new(1, -24, 0, 24), Position = UDim2.new(0, 14, 0, 4),
+                Text = o.Name or "Консоль", Font = Enum.Font.GothamBold, TextSize = 13,
             })
             local scroll = Create("ScrollingFrame", {
-                Size = UDim2.new(1, -16, 1, -30), Position = UDim2.new(0, 8, 0, 24),
+                Size = UDim2.new(1, -24, 1, -36), Position = UDim2.new(0, 12, 0, 30),
                 BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 2,
                 CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y, Parent = card,
             })
@@ -1701,7 +1923,7 @@ function Library:CreateWindow(cfg)
                 local prefix = o.Timestamp == false and "" or ("[" .. os.date("%H:%M:%S") .. "] ")
                 local l = Create("TextLabel", {
                     Size = UDim2.new(1, -4, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
-                    BackgroundTransparency = 1, Font = Enum.Font.Code, TextSize = 11, TextWrapped = true,
+                    BackgroundTransparency = 1, Font = Enum.Font.Code, TextSize = 12, TextWrapped = true,
                     TextXAlignment = Enum.TextXAlignment.Left, Text = prefix .. tostring(text),
                     LayoutOrder = count, Parent = scroll,
                 })
@@ -1728,24 +1950,25 @@ function Library:CreateWindow(cfg)
         function Obj:Profile(o)
             o = o or {}
             local plr = o.Player or Players.LocalPlayer
-            local card = Box(parent, { Size = UDim2.new(1, 0, 0, 64) }, "Element")
-            Round(card, 8); Stroke(card)
+            local card = Box(parent, { Size = UDim2.new(1, 0, 0, 74) }, "Element")
+            Round(card, 10); Stroke(card)
             local avatar = Create("ImageLabel", {
-                Size = UDim2.fromOffset(48, 48), Position = UDim2.fromOffset(8, 8),
+                Size = UDim2.fromOffset(54, 54), Position = UDim2.fromOffset(10, 10),
                 BackgroundTransparency = 0, BorderSizePixel = 0, Image = "", Parent = card,
             })
-            Round(avatar, 24)
+            Round(avatar, 27)
+            Stroke(avatar, "Accent", 2)
             Bind(avatar, "BackgroundColor3", "Background")
             local nameL = Label(card, {
-                Size = UDim2.new(1, -72, 0, 18), Position = UDim2.new(0, 64, 0, 9),
-                Text = plr.DisplayName, Font = Enum.Font.GothamBold, TextTruncate = Enum.TextTruncate.AtEnd,
+                Size = UDim2.new(1, -82, 0, 20), Position = UDim2.new(0, 74, 0, 10),
+                Text = plr.DisplayName, Font = Enum.Font.GothamBold, TextSize = 15, TextTruncate = Enum.TextTruncate.AtEnd,
             })
             Label(card, {
-                Size = UDim2.new(1, -72, 0, 14), Position = UDim2.new(0, 64, 0, 27),
+                Size = UDim2.new(1, -82, 0, 16), Position = UDim2.new(0, 74, 0, 31),
                 Text = "@" .. plr.Name, TextSize = 12, TextTruncate = Enum.TextTruncate.AtEnd,
             }, "SubText")
             Label(card, {
-                Size = UDim2.new(1, -72, 0, 14), Position = UDim2.new(0, 64, 0, 42),
+                Size = UDim2.new(1, -82, 0, 14), Position = UDim2.new(0, 74, 0, 50),
                 Text = "ID " .. tostring(plr.UserId) .. "  |  " .. tostring(plr.AccountAge) .. " дн.",
                 TextSize = 11, TextTruncate = Enum.TextTruncate.AtEnd,
             }, "Accent")
@@ -1765,33 +1988,30 @@ function Library:CreateWindow(cfg)
         function Obj:Collapsible(o)
             o = o or {}
             local open = o.Open == true
-            local holder = Box(parent, { Size = UDim2.new(1, 0, 0, 34), ClipsDescendants = true }, "Element")
-            Round(holder, 8); Stroke(holder)
+            local holder = Box(parent, { Size = UDim2.new(1, 0, 0, 42), ClipsDescendants = true }, "Element")
+            Round(holder, 10); Stroke(holder)
             local header = Create("TextButton", {
-                Size = UDim2.new(1, 0, 0, 34), BackgroundTransparency = 1, Text = "", Parent = holder,
+                Size = UDim2.new(1, 0, 0, 42), BackgroundTransparency = 1, Text = "", Parent = holder,
             })
             Label(header, {
-                Size = UDim2.new(1, -40, 1, 0), Position = UDim2.new(0, 10, 0, 0),
-                Text = o.Name or "Группа", Font = Enum.Font.GothamBold,
+                Size = UDim2.new(1, -48, 1, 0), Position = UDim2.new(0, 14, 0, 0),
+                Text = o.Name or "Группа", Font = Enum.Font.GothamBold, TextSize = 14,
                 TextTruncate = Enum.TextTruncate.AtEnd,
             })
-            local arrow = Label(header, {
-                Size = UDim2.new(0, 20, 1, 0), Position = UDim2.new(1, -28, 0, 0), Text = "v",
-                Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Center,
-            }, "Accent")
+            local arrow = Chevron(header, UDim2.new(1, -30, 0.5, -7), 0)
 
             local inner = Create("Frame", {
-                Size = UDim2.new(1, 0, 0, 0), Position = UDim2.new(0, 0, 0, 34),
+                Size = UDim2.new(1, 0, 0, 0), Position = UDim2.new(0, 0, 0, 42),
                 BackgroundTransparency = 1, Parent = holder,
             })
-            local lay = ListLayout(inner, 6)
-            Pad(inner, 2, 8, 8, 8)
+            local lay = ListLayout(inner, 8)
+            Pad(inner, 2, 10, 10, 10)
 
             local function targetHeight()
-                return 34 + lay.AbsoluteContentSize.Y + 10
+                return 42 + lay.AbsoluteContentSize.Y + 12
             end
             local function resize(anim)
-                Apply(holder, { Size = UDim2.new(1, 0, 0, open and targetHeight() or 34) }, anim, 0.18)
+                Apply(holder, { Size = UDim2.new(1, 0, 0, open and targetHeight() or 42) }, anim, 0.3, Enum.EasingStyle.Quint)
             end
             lay:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(function()
                 if open then resize(false) end
@@ -1802,11 +2022,14 @@ function Library:CreateWindow(cfg)
 
             function sub:SetOpen(v)
                 open = v and true or false
-                Tween(arrow, { Rotation = open and 180 or 0 }, 0.18)
+                Tween(arrow, { Rotation = open and 180 or 0 }, 0.3, Enum.EasingStyle.Back)
                 resize(true)
             end
             function sub:Toggle() sub:SetOpen(not open) end
-            header.MouseButton1Click:Connect(function() sub:Toggle() end)
+            header.MouseButton1Click:Connect(function()
+                PlayClick()
+                sub:Toggle()
+            end)
 
             Reg(holder, o.Name, "group")
             if open then
@@ -1823,45 +2046,49 @@ function Library:CreateWindow(cfg)
         local Tab = { Name = opts.Name or "Tab" }
 
         local btn = Create("TextButton", {
-            Size = UDim2.new(1, 0, 0, 32), BackgroundTransparency = 1, Text = "",
+            Size = UDim2.new(1, 0, 0, 40), BackgroundTransparency = 1, Text = "",
             AutoButtonColor = false, BorderSizePixel = 0, Parent = tabList,
         })
-        Round(btn, 7)
+        Round(btn, 10)
         Bind(btn, "BackgroundColor3", "Accent")
+        local bst = Create("UIStroke", { Thickness = 1, Transparency = 1, Parent = btn })
+        Bind(bst, "Color", "Accent")
         local bar = Box(btn, {
-            Size = UDim2.new(0, 3, 0.6, 0), Position = UDim2.new(0, 2, 0.2, 0), BackgroundTransparency = 1,
+            Size = UDim2.new(0, 4, 0.55, 0), Position = UDim2.new(0, 4, 0.225, 0), BackgroundTransparency = 1,
         }, "Accent")
         Round(bar, 2)
 
-        local textX, icon = 14, nil
+        local textX, icon = 18, nil
         if opts.Icon then
             local img = tostring(opts.Icon)
             if tonumber(img) then img = "rbxassetid://" .. img end
             icon = Create("ImageLabel", {
-                Size = UDim2.fromOffset(16, 16), Position = UDim2.new(0, 12, 0.5, -8),
+                Size = UDim2.fromOffset(18, 18), Position = UDim2.new(0, 14, 0.5, -9),
                 BackgroundTransparency = 1, Image = img, Parent = btn,
             })
-            textX = 34
+            textX = 40
         end
         local label = Label(btn, {
             Size = UDim2.new(1, -textX - 4, 1, 0), Position = UDim2.new(0, textX, 0, 0),
-            Text = Tab.Name, TextTruncate = Enum.TextTruncate.AtEnd,
+            Text = Tab.Name, TextSize = 14, TextTruncate = Enum.TextTruncate.AtEnd,
         }, false)
 
         local page = Create("ScrollingFrame", {
             Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, BorderSizePixel = 0,
-            ScrollBarThickness = 3, CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y,
+            ScrollBarThickness = 4, CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y,
             Visible = false, Parent = content,
         })
         Bind(page, "ScrollBarImageColor3", "Accent")
-        ListLayout(page, 6)
-        Pad(page, 8, 8, 8, 8)
+        ListLayout(page, 8)
+        Pad(page, 10, 10, 10, 10)
 
         local entry = { btn = btn, page = page, items = {} }
         local function paint(sel, anim)
             Apply(label, { TextColor3 = sel and T.Text or T.SubText }, anim)
+            label.Font = sel and Enum.Font.GothamBold or Enum.Font.GothamMedium
             Apply(bar, { BackgroundTransparency = sel and 0 or 1 }, anim)
-            Apply(btn, { BackgroundTransparency = sel and 0.88 or 1 }, anim)
+            Apply(btn, { BackgroundTransparency = sel and 0.82 or 1 }, anim)
+            Apply(bst, { Transparency = sel and 0.5 or 1 }, anim)
             if icon then Apply(icon, { ImageColor3 = sel and T.Accent or T.SubText }, anim) end
         end
         entry.paint = paint
@@ -1870,8 +2097,14 @@ function Library:CreateWindow(cfg)
         tabs[#tabs + 1] = entry
         tabsByName[Tab.Name] = Tab
         btn.MouseButton1Click:Connect(function()
-            PlayClick()
+            Snd("tab")
             SelectTab(entry)
+        end)
+        btn.MouseEnter:Connect(function()
+            if currentTab ~= entry then Tween(btn, { BackgroundTransparency = 0.93 }, 0.12) end
+        end)
+        btn.MouseLeave:Connect(function()
+            if currentTab ~= entry then Tween(btn, { BackgroundTransparency = 1 }, 0.15) end
         end)
         if #tabs == 1 then SelectTab(entry) end
 
@@ -2119,204 +2352,23 @@ function Library:CreateWindow(cfg)
             })
         end
 
-        tab:Section("Конфиги")
-        local typed, selected, importText = "", nil, ""
-        tab:Input({
-            Name = "Имя конфига", Placeholder = "default",
-            Callback = function(t) typed = t end,
-        })
-        local list = tab:Dropdown({
-            Name = "Сохранённые", Options = Window:ListConfigs(), Search = false,
-            Callback = function(v) selected = v end,
-        })
-        local function pickName()
-            if typed ~= "" then return typed end
-            return selected
-        end
-        local function refresh() list:Refresh(Window:ListConfigs()) end
-
-        tab:Button({
-            Name = "Сохранить", Style = "Accent",
-            Callback = function()
-                local n = pickName()
-                local ok, err = Window:SaveConfig(n)
-                if ok then
-                    Window:Notify({ Title = "Конфиг", Text = "Сохранён: " .. n, Type = "success" })
-                    refresh()
-                else
-                    Window:Notify({ Title = "Ошибка", Text = tostring(err), Type = "error" })
-                end
-            end,
-        })
-        tab:Button({
-            Name = "Загрузить",
-            Callback = function()
-                local n = selected or typed
-                local ok, err = Window:LoadConfig(n)
-                if ok then
-                    Window:Notify({ Title = "Конфиг", Text = "Загружен: " .. tostring(n), Type = "success" })
-                else
-                    Window:Notify({ Title = "Ошибка", Text = tostring(err), Type = "error" })
-                end
-            end,
-        })
-        tab:Button({
-            Name = "Удалить",
-            Callback = function()
-                if selected and Window:DeleteConfig(selected) then
-                    Window:Notify({ Title = "Конфиг", Text = "Удалён: " .. selected, Type = "warning" })
-                    selected = nil
-                    refresh()
-                else
-                    Window:Notify({ Title = "Ошибка", Text = "Выбери конфиг в списке", Type = "error" })
-                end
-            end,
-        })
-        tab:Button({
-            Name = "Сделать автозагрузкой", Desc = "Грузится через Window:LoadAutoConfig()",
-            Callback = function()
-                local n = selected or typed
-                if n and n ~= "" and Window:SetAutoLoad(n) then
-                    Window:Notify({ Title = "Автозагрузка", Text = "Выбран: " .. n, Type = "success" })
-                else
-                    Window:Notify({ Title = "Ошибка", Text = "Нет имени конфига", Type = "error" })
-                end
-            end,
-        })
+        tab:Section("Звук и анимации")
         tab:Toggle({
-            Name = "Автосохранение", Desc = "Раз в 30 секунд в выбранный конфиг",
-            Callback = function(v)
-                local n = pickName()
-                if v and (not n or n == "") then n = "autosave" end
-                Window:SetAutoSave(n, v, 30)
-                if v then Window:Notify({ Title = "Автосохранение", Text = "Файл: " .. n, Duration = 3 }) end
-            end,
-        })
-        tab:Button({ Name = "Обновить список", Callback = refresh })
-
-        local share = tab:Collapsible({ Name = "Перенос конфига текстом" })
-        share:Button({
-            Name = "Скопировать конфиг",
-            Callback = function()
-                if setclipboard then
-                    setclipboard(Window:ExportConfig())
-                    Window:Notify({ Title = "Конфиг", Text = "Скопирован в буфер", Type = "success" })
-                else
-                    Window:Notify({ Title = "Ошибка", Text = "Нет setclipboard", Type = "error" })
-                end
-            end,
-        })
-        share:Input({
-            Name = "Вставь текст конфига", Placeholder = "{...}",
-            Callback = function(t) importText = t end,
-        })
-        share:Button({
-            Name = "Применить текст",
-            Callback = function()
-                local ok, err = Window:ImportConfig(importText)
-                if ok then
-                    Window:Notify({ Title = "Конфиг", Text = "Применён", Type = "success" })
-                else
-                    Window:Notify({ Title = "Ошибка", Text = tostring(err), Type = "error" })
-                end
-            end,
-        })
-
-        tab:Section("Утилиты")
-        tab:Toggle({
-            Name = "Анти-АФК", Desc = "Не кикает за бездействие",
-            Callback = function(v) Window:SetAntiAFK(v) end,
+            Name = "Звуки интерфейса", Default = Window.SoundsEnabled, Flag = "ui_sounds", NoInit = true,
+            Callback = function(v) Window:SetSoundsEnabled(v) end,
         })
         tab:Slider({
-            Name = "Лимит FPS", Desc = "Нужен setfpscap в executor", Min = 30, Max = 360,
-            Default = 60, Increment = 10, NoInit = true,
+            Name = "Громкость", Min = 0, Max = 100, Default = math.floor(Window.SoundVolume * 100),
+            Increment = 5, Suffix = "%", Flag = "ui_volume", NoInit = true,
             Callback = function(v)
-                if setfpscap then setfpscap(v) end
+                Window:SetSoundVolume(v / 100)
+                Window:PlaySound("click")
             end,
         })
-        tab:Button({
-            Name = "Перезайти на сервер",
-            Callback = function()
-                Window:Confirm("Перезайти?", "Ты вернёшься в эту же игру.", function()
-                    pcall(function()
-                        game:GetService("TeleportService"):Teleport(game.PlaceId, Players.LocalPlayer)
-                    end)
-                end)
-            end,
-        })
-        tab:Button({
-            Name = "Скопировать JobId",
-            Callback = function()
-                if setclipboard then
-                    setclipboard(tostring(game.JobId))
-                    Window:Notify({ Title = "Скопировано", Text = "JobId в буфере", Type = "success", Duration = 2 })
-                else
-                    Window:Notify({ Title = "Ошибка", Text = "Нет setclipboard", Type = "error" })
-                end
-            end,
-        })
-        tab:Button({
-            Name = "Скопировать PlaceId",
-            Callback = function()
-                if setclipboard then
-                    setclipboard(tostring(game.PlaceId))
-                    Window:Notify({ Title = "Скопировано", Text = "PlaceId в буфере", Type = "success", Duration = 2 })
-                else
-                    Window:Notify({ Title = "Ошибка", Text = "Нет setclipboard", Type = "error" })
-                end
-            end,
+        tab:Toggle({
+            Name = "Анимации", Desc = "Выключи, если меню лагает", Default = Library.AnimSpeed > 0,
+            Flag = "ui_anim", NoInit = true,
+            Callback = function(v) Library.AnimSpeed = v and 1 or 0 end,
         })
 
-        tab:Section("О библиотеке")
-        tab:Info({ Name = "RubyUI", Value = "v" .. Library.Version })
-        tab:Info({ Name = "PlaceId", Value = tostring(game.PlaceId) })
-        local fpsInfo = tab:Info({ Name = "FPS", Value = "..." })
-        task.spawn(function()
-            while not Window._destroyed do
-                fpsInfo:Set(tostring(Window.FPS))
-                task.wait(1)
-            end
-        end)
-        tab:Button({
-            Name = "Выгрузить интерфейс", Desc = "Полностью убирает меню",
-            Callback = function() Window:Destroy() end,
-        })
-        return tab
-    end
-
-    ------------------------------------------------------------ заставка
-    if cfg.Intro ~= false then
-        local splash = Box(main, { Size = UDim2.fromScale(1, 1), ZIndex = 200, Active = true }, "Background")
-        Round(splash, R)
-        local big = Label(splash, {
-            Size = UDim2.fromScale(1, 0.2), Position = UDim2.fromScale(0, 0.36),
-            Text = cfg.Title or "RubyUI", Font = Enum.Font.GothamBold, TextSize = 26,
-            TextXAlignment = Enum.TextXAlignment.Center, TextTransparency = 1,
-        })
-        local sub = Label(splash, {
-            Size = UDim2.fromScale(1, 0.1), Position = UDim2.fromScale(0, 0.56),
-            Text = cfg.SubTitle ~= nil and cfg.SubTitle ~= "" and cfg.SubTitle or ("RubyUI v" .. Library.Version),
-            TextSize = 13, TextXAlignment = Enum.TextXAlignment.Center, TextTransparency = 1,
-        }, "Accent")
-        Tween(big, { TextTransparency = 0 }, 0.4)
-        Tween(sub, { TextTransparency = 0 }, 0.5)
-        task.delay(1.1, function()
-            Tween(big, { TextTransparency = 1 }, 0.3)
-            Tween(sub, { TextTransparency = 1 }, 0.3)
-            Tween(splash, { BackgroundTransparency = 1 }, 0.35)
-            task.delay(0.4, function() splash:Destroy() end)
-        end)
-    end
-
-    Library.Windows[#Library.Windows + 1] = Window
-    return Window
-end
-
-function Library:Unload()
-    for i = #Library.Windows, 1, -1 do
-        local w = Library.Windows[i]
-        if w then w:Destroy() end
-    end
-end
-
-return Library
+       
